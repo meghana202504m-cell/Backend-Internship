@@ -1,4 +1,4 @@
-
+import httpx
 from fastapi import FastAPI, HTTPException, status
 from pydantic import BaseModel
 
@@ -111,3 +111,38 @@ def delete_item(item_id: int):
         status_code=404,
         detail="Item not found"
     )
+@app.get("/external")
+async def get_external_data():
+    url = "https://jsonplaceholder.typicode.com/posts/1"
+
+    try:
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            response = await client.get(url)
+
+            response.raise_for_status()
+
+            data = response.json()
+
+        return {
+            "id": data["id"],
+            "title": data["title"],
+            "body": data["body"]
+        }
+
+    except httpx.TimeoutException:
+        raise HTTPException(
+            status_code=504,
+            detail="External API request timed out"
+        )
+
+    except httpx.HTTPStatusError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=f"External API returned status {exc.response.status_code}"
+        )
+
+    except (httpx.RequestError, ValueError, KeyError):
+        raise HTTPException(
+            status_code=503,
+            detail="External API is unavailable or returned invalid data"
+        )
