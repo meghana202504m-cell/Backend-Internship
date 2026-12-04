@@ -1,5 +1,6 @@
 
 import os
+import logging
 from datetime import datetime, timedelta, timezone
 
 import httpx
@@ -8,58 +9,112 @@ from jwt.exceptions import InvalidTokenError
 from dotenv import load_dotenv
 from pwdlib import PasswordHash
 
-from fastapi import FastAPI, HTTPException, Depends, status
-from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
-from pydantic import BaseModel
+from fastapi import (
+    FastAPI,
+    HTTPException,
+    Depends,
+    status,
+    Request
+)
+from fastapi.security import (
+    OAuth2PasswordBearer,
+    OAuth2PasswordRequestForm
+)
+from fastapi.responses import JSONResponse
+from fastapi.exceptions import RequestValidationError
+
+from pydantic import BaseModel, Field, EmailStr
+from fastapi.encoders import jsonable_encoder
 
 
 # --------------------------------------------------
-# APPLICATION CONFIGURATION
+# CONFIGURATION
 # --------------------------------------------------
-
-app = FastAPI(title="Backend Internship API")
 
 load_dotenv()
 
 SECRET_KEY = os.getenv("SECRET_KEY")
 
 if not SECRET_KEY:
-    raise RuntimeError("SECRET_KEY is missing from .env file")
+    raise RuntimeError("SECRET_KEY is missing. Add it to your .env file.")
 
 ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = 30
 
-password_hash = PasswordHash.recommended()
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(levelname)s:%(name)s:%(message)s"
+)
+
+logger = logging.getLogger(__name__)
+
+app = FastAPI(title="Backend Internship API")
 
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="login")
+password_hash = PasswordHash.recommended()
+
+
+# --------------------------------------------------
+# CUSTOM ERROR HANDLERS
+# --------------------------------------------------
+
+@app.exception_handler(HTTPException)
+async def custom_http_exception_handler(request: Request, exc: HTTPException):
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={
+            "error": {
+                "code": exc.status_code,
+                "message": exc.detail
+            }
+        },
+        headers=exc.headers
+    )
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_exception_handler(
+    request: Request,
+    exc: RequestValidationError
+):
+    return JSONResponse(
+        status_code=422,
+        content={
+            "error": {
+                "code": 422,
+                "message": "Input validation failed",
+                "details": jsonable_encoder(exc.errors())
+            }
+        }
+    )
 
 
 # --------------------------------------------------
 # PYDANTIC MODELS
 # --------------------------------------------------
 
-class ItemCreate(BaseModel):
-    name: str
-    price: float
-
-
-class Item(BaseModel):
-    id: int
-    name: str
-    price: float
-    owner_username: str
-
-
 class UserCreate(BaseModel):
-    username: str
-    email: str
-    password: str
+    username: str = Field(min_length=3, max_length=30)
+    email: EmailStr
+    password: str = Field(min_length=8, max_length=100)
 
 
 class UserPublic(BaseModel):
     username: str
-    email: str
+    email: EmailStr
     role: str
+
+
+class ItemCreate(BaseModel):
+    name: str = Field(min_length=2, max_length=50)
+    price: float = Field(gt=0)
+
+
+class Item(BaseModel):
+    id: int
+    name: str = Field(min_length=2, max_length=50)
+    price: float = Field(gt=0)
+    owner_username: str
 
 
 # --------------------------------------------------
@@ -71,90 +126,18 @@ users_db = {}
 
 
 # --------------------------------------------------
-# DAY 1: BASIC FASTAPI ENDPOINTS
+# PASSWORD AND TOKEN FUNCTIONS
 # --------------------------------------------------
 
-@app.get("/health")
-def health_check():
-    return {"status": "healthy"}
-
-
-# --------------------------------------------------
-# DAY 2: CRUD OPERATIONS
-# --------------------------------------------------
-
-@app.get("/items", response_model=list[Item])
-def get_items():
-    return items
-
-
-@app.get("/items/{item_id}", response_model=Item)
-def get_item(item_id: int):
-
-    for item in items:
-        if item.id == item_id:
-            return item
-
-    raise HTTPException(
-        status_code=status.HTTP_404_NOT_FOUND,
-        detail="Item not found"
-    )
-
-
-# --------------------------------------------------
-# DAY 3: EXTERNAL API INTEGRATION USING HTTPX
-# --------------------------------------------------
-
-@app.get("/external")
-async def get_external_data():
-
-    url = "https://jsonplaceholder.typicode.com/posts/1"
-
-    try:
-        async with httpx.AsyncClient(timeout=5.0) as client:
-            response = await client.get(url)
-            response.raise_for_status()
-            data = response.json()
-
-        return {
-            "id": data["id"],
-            "title": data["title"],
-            "body": data["body"]
-        }
-
-    except httpx.TimeoutException:
-        raise HTTPException(
-            status_code=504,
-            detail="External API request timed out"
-        )
-
-    except httpx.HTTPStatusError as exc:
-        raise HTTPException(
-            status_code=502,
-            detail=f"External API returned status {exc.response.status_code}"
-        )
-
-    except (httpx.RequestError, ValueError, KeyError):
-        raise HTTPException(
-            status_code=503,
-            detail="External API is unavailable or returned invalid data"
-        )
-
-
-# --------------------------------------------------
-# DAY 4: PASSWORD HASHING AND AUTHENTICATION
-# --------------------------------------------------
-
-def get_password_hash(password: str):
+def get_password_hash(password: str) -> str:
     return password_hash.hash(password)
 
 
-def verify_password(plain_password: str, hashed_password: str):
+def verify_password(plain_password: str, hashed_password: str) -> bool:
     return password_hash.verify(plain_password, hashed_password)
 
 
 def create_access_token(username: str):
-
     expire = datetime.now(timezone.utc) + timedelta(
         minutes=ACCESS_TOKEN_EXPIRE_MINUTES
     )
@@ -164,20 +147,32 @@ def create_access_token(username: str):
         "exp": expire
     }
 
-    token = jwt.encode(
-        payload,
-        SECRET_KEY,
-        algorithm=ALGORITHM
-    )
+    return jwt.encode(payload, SECRET_KEY, algorithm=ALGORITHM)
 
-    return token
 
+# --------------------------------------------------
+# DEVELOPMENT ADMIN ACCOUNT
+# --------------------------------------------------
+
+admin_password = get_password_hash("AdminPass123")
+
+users_db["admin"] = {
+    "username": "admin",
+    "email": "admin@example.com",
+    "hashed_password": admin_password,
+    "role": "admin"
+}
+
+
+# --------------------------------------------------
+# AUTHENTICATION DEPENDENCY
+# --------------------------------------------------
 
 def get_current_user(token: str = Depends(oauth2_scheme)):
 
     credentials_exception = HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
-        detail="Could not validate credentials",
+        detail="Invalid or expired credentials",
         headers={"WWW-Authenticate": "Bearer"}
     )
 
@@ -190,7 +185,7 @@ def get_current_user(token: str = Depends(oauth2_scheme)):
 
         username = payload.get("sub")
 
-        if username is None:
+        if not username:
             raise credentials_exception
 
     except InvalidTokenError:
@@ -205,29 +200,10 @@ def get_current_user(token: str = Depends(oauth2_scheme)):
 
 
 # --------------------------------------------------
-# DAY 5: CREATE ADMIN ACCOUNT FOR TESTING
+# ADMIN AUTHORIZATION DEPENDENCY
 # --------------------------------------------------
 
-# Temporary development-only admin account.
-# Do not hardcode admin credentials in production.
-
-admin_password = get_password_hash("AdminPass123")
-
-users_db["admin"] = {
-    "username": "admin",
-    "email": "admin@example.com",
-    "hashed_password": admin_password,
-    "role": "admin"
-}
-
-
-# --------------------------------------------------
-# DAY 5: AUTHORIZATION DEPENDENCY
-# --------------------------------------------------
-
-def get_admin_user(
-    current_user: dict = Depends(get_current_user)
-):
+def get_admin_user(current_user: dict = Depends(get_current_user)):
 
     if current_user["role"] != "admin":
         raise HTTPException(
@@ -239,41 +215,98 @@ def get_admin_user(
 
 
 # --------------------------------------------------
-# DAY 4: USER REGISTRATION
+# BASIC ROUTES
 # --------------------------------------------------
 
-@app.post("/register", status_code=status.HTTP_201_CREATED)
-def register_user(user: UserCreate):
+@app.get("/")
+def home():
+    return {"message": "Welcome to Backend Internship API"}
+
+
+@app.get("/health")
+def health_check():
+    return {"status": "healthy"}
+
+
+# --------------------------------------------------
+# EXTERNAL API
+# --------------------------------------------------
+
+@app.get("/external")
+async def get_external_data():
+
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            response = await client.get(
+                "https://jsonplaceholder.typicode.com/posts/1"
+            )
+
+            response.raise_for_status()
+            return response.json()
+
+    except httpx.TimeoutException:
+        raise HTTPException(
+            status_code=504,
+            detail="External API request timed out"
+        )
+
+    except httpx.HTTPStatusError:
+        raise HTTPException(
+            status_code=502,
+            detail="External API returned an error"
+        )
+
+    except httpx.RequestError:
+        raise HTTPException(
+            status_code=502,
+            detail="Could not connect to external API"
+        )
+
+
+# --------------------------------------------------
+# REGISTER
+# --------------------------------------------------
+
+@app.post(
+    "/register",
+    response_model=UserPublic,
+    status_code=status.HTTP_201_CREATED
+)
+def register(user: UserCreate):
 
     if user.username in users_db:
         raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Username already exists"
+            status_code=409,
+            detail="Username already registered"
         )
 
-    hashed_password = get_password_hash(user.password)
+    for existing_user in users_db.values():
+        if existing_user["email"].lower() == user.email.lower():
+            raise HTTPException(
+                status_code=409,
+                detail="Email already registered"
+            )
 
-    users_db[user.username] = {
+    new_user = {
         "username": user.username,
         "email": user.email,
-        "hashed_password": hashed_password,
+        "hashed_password": get_password_hash(user.password),
         "role": "user"
     }
 
-    return {
-        "message": "User registered successfully",
-        "username": user.username
-    }
+    users_db[user.username] = new_user
+
+    logger.info("User registered: %s", user.username)
+
+    return new_user
 
 
 # --------------------------------------------------
-# DAY 4: USER LOGIN
+# LOGIN
 # --------------------------------------------------
 
 @app.post("/login")
-def login_user(
-    form_data: OAuth2PasswordRequestForm = Depends()
-):
+def login(form_data: OAuth2PasswordRequestForm = Depends()):
 
     user = users_db.get(form_data.username)
 
@@ -289,6 +322,8 @@ def login_user(
 
     access_token = create_access_token(user["username"])
 
+    logger.info("User logged in: %s", user["username"])
+
     return {
         "access_token": access_token,
         "token_type": "bearer"
@@ -296,19 +331,44 @@ def login_user(
 
 
 # --------------------------------------------------
-# DAY 4: GET CURRENT LOGGED-IN USER
+# CURRENT USER
 # --------------------------------------------------
 
 @app.get("/me", response_model=UserPublic)
 def read_current_user(
     current_user: dict = Depends(get_current_user)
 ):
-
     return current_user
 
 
 # --------------------------------------------------
-# DAY 5: CREATE ITEM WITH OWNER INFORMATION
+# GET ALL ITEMS
+# --------------------------------------------------
+
+@app.get("/items", response_model=list[Item])
+def get_items():
+    return items
+
+
+# --------------------------------------------------
+# GET ITEM BY ID
+# --------------------------------------------------
+
+@app.get("/items/{item_id}", response_model=Item)
+def get_item(item_id: int):
+
+    for item in items:
+        if item.id == item_id:
+            return item
+
+    raise HTTPException(
+        status_code=404,
+        detail="Item not found"
+    )
+
+
+# --------------------------------------------------
+# CREATE ITEM
 # --------------------------------------------------
 
 @app.post(
@@ -321,8 +381,13 @@ def create_item(
     current_user: dict = Depends(get_current_user)
 ):
 
+    new_item_id = max(
+        (existing.id for existing in items),
+        default=0
+    ) + 1
+
     new_item = Item(
-        id=max((existing.id for existing in items), default=0) + 1,
+        id=new_item_id,
         name=item.name,
         price=item.price,
         owner_username=current_user["username"]
@@ -330,11 +395,17 @@ def create_item(
 
     items.append(new_item)
 
+    logger.info(
+        "Item %s created by %s",
+        new_item_id,
+        current_user["username"]
+    )
+
     return new_item
 
 
 # --------------------------------------------------
-# DAY 5: UPDATE ONLY OWN ITEMS
+# UPDATE ITEM - OWNER ONLY
 # --------------------------------------------------
 
 @app.put("/items/{item_id}", response_model=Item)
@@ -348,50 +419,67 @@ def update_item(
 
         if existing_item.id == item_id:
 
-            if existing_item.owner_username != current_user["username"]:
+            if (
+                existing_item.owner_username
+                != current_user["username"]
+                and current_user["role"] != "admin"
+            ):
                 raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
+                    status_code=403,
                     detail="You can only edit your own items"
                 )
 
-            updated_item_data = Item(
+            updated = Item(
                 id=item_id,
                 name=updated_item.name,
                 price=updated_item.price,
                 owner_username=existing_item.owner_username
             )
 
-            items[index] = updated_item_data
+            items[index] = updated
 
-            return updated_item_data
+            return updated
 
     raise HTTPException(
-        status_code=status.HTTP_404_NOT_FOUND,
+        status_code=404,
         detail="Item not found"
     )
 
 
 # --------------------------------------------------
-# DAY 5: DELETE ITEMS - ADMIN ONLY
+# DELETE ITEM - OWNER OR ADMIN
 # --------------------------------------------------
 
 @app.delete("/items/{item_id}")
 def delete_item(
     item_id: int,
-    current_user: dict = Depends(get_admin_user)
+    current_user: dict = Depends(get_current_user)
 ):
 
-    for index, item in enumerate(items):
+    for item in items:
 
         if item.id == item_id:
 
-            items.pop(index)
+            is_admin = current_user["role"] == "admin"
+            is_owner = item.owner_username == current_user["username"]
 
-            return {
-                "message": "Item deleted successfully"
-            }
+            if not is_admin and not is_owner:
+                raise HTTPException(
+                    status_code=403,
+                    detail="You can only delete your own items"
+                )
+
+            items.remove(item)
+
+            logger.info(
+                "Item %s deleted by %s",
+                item_id,
+                current_user["username"]
+            )
+
+            return {"message": "Item deleted successfully"}
 
     raise HTTPException(
-        status_code=status.HTTP_404_NOT_FOUND,
+        status_code=404,
         detail="Item not found"
     )
