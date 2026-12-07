@@ -1,6 +1,7 @@
 
 import os
 import logging
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 
 import httpx
@@ -16,15 +17,22 @@ from fastapi import (
     status,
     Request
 )
+
 from fastapi.security import (
     OAuth2PasswordBearer,
     OAuth2PasswordRequestForm
 )
+
 from fastapi.responses import JSONResponse
 from fastapi.exceptions import RequestValidationError
+from fastapi.encoders import jsonable_encoder
 
 from pydantic import BaseModel, Field, EmailStr
-from fastapi.encoders import jsonable_encoder
+
+from sqlmodel import SQLModel, Field as SQLField
+from sqlmodel import Session, select
+
+from database import engine, get_session, create_db_and_tables
 
 
 # --------------------------------------------------
@@ -36,7 +44,9 @@ load_dotenv()
 SECRET_KEY = os.getenv("SECRET_KEY")
 
 if not SECRET_KEY:
-    raise RuntimeError("SECRET_KEY is missing. Add it to your .env file.")
+    raise RuntimeError(
+        "SECRET_KEY is missing. Add it to your .env file."
+    )
 
 ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = 30
@@ -48,10 +58,26 @@ logging.basicConfig(
 
 logger = logging.getLogger(__name__)
 
-app = FastAPI(title="Backend Internship API")
+password_hash = PasswordHash.recommended()
 
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="login")
-password_hash = PasswordHash.recommended()
+
+
+# --------------------------------------------------
+# DATABASE STARTUP
+# --------------------------------------------------
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    create_db_and_tables()
+    logger.info("Database tables created successfully")
+    yield
+
+
+app = FastAPI(
+    title="Backend Internship API",
+    lifespan=lifespan
+)
 
 
 # --------------------------------------------------
@@ -59,7 +85,10 @@ password_hash = PasswordHash.recommended()
 # --------------------------------------------------
 
 @app.exception_handler(HTTPException)
-async def custom_http_exception_handler(request: Request, exc: HTTPException):
+async def custom_http_exception_handler(
+    request: Request,
+    exc: HTTPException
+):
     return JSONResponse(
         status_code=exc.status_code,
         content={
@@ -90,7 +119,7 @@ async def validation_exception_handler(
 
 
 # --------------------------------------------------
-# PYDANTIC MODELS
+# PYDANTIC REQUEST AND RESPONSE MODELS
 # --------------------------------------------------
 
 class UserCreate(BaseModel):
@@ -110,34 +139,67 @@ class ItemCreate(BaseModel):
     price: float = Field(gt=0)
 
 
-class Item(BaseModel):
+class ItemPublic(BaseModel):
     id: int
-    name: str = Field(min_length=2, max_length=50)
-    price: float = Field(gt=0)
+    name: str
+    price: float
     owner_username: str
 
 
 # --------------------------------------------------
-# IN-MEMORY DATABASE
+# SQLMODEL DATABASE TABLE
 # --------------------------------------------------
 
-items = []
+class Item(SQLModel, table=True):
+    id: int | None = SQLField(
+        default=None,
+        primary_key=True
+    )
+
+    name: str = SQLField(
+        min_length=2,
+        max_length=50
+    )
+
+    price: float = SQLField(gt=0)
+
+    owner_username: str
+
+
+# --------------------------------------------------
+# IN-MEMORY USER STORAGE
+# --------------------------------------------------
+
+# Items are stored in SQLite.
+# User accounts are still stored in memory for this task.
+
 users_db = {}
 
 
 # --------------------------------------------------
-# PASSWORD AND TOKEN FUNCTIONS
+# PASSWORD FUNCTIONS
 # --------------------------------------------------
 
 def get_password_hash(password: str) -> str:
     return password_hash.hash(password)
 
 
-def verify_password(plain_password: str, hashed_password: str) -> bool:
-    return password_hash.verify(plain_password, hashed_password)
+def verify_password(
+    plain_password: str,
+    hashed_password: str
+) -> bool:
+    return password_hash.verify(
+        plain_password,
+        hashed_password
+    )
 
+
+# --------------------------------------------------
+# JWT TOKEN CREATION
+# --------------------------------------------------
 
 def create_access_token(username: str):
+
     expire = datetime.now(timezone.utc) + timedelta(
         minutes=ACCESS_TOKEN_EXPIRE_MINUTES
     )
@@ -147,7 +209,11 @@ def create_access_token(username: str):
         "exp": expire
     }
 
-    return jwt.encode(payload, SECRET_KEY, algorithm=ALGORITHM)
+    return jwt.encode(
+        payload,
+        SECRET_KEY,
+        algorithm=ALGORITHM
+    )
 
 
 # --------------------------------------------------
@@ -165,10 +231,12 @@ users_db["admin"] = {
 
 
 # --------------------------------------------------
-# AUTHENTICATION DEPENDENCY
+# AUTHENTICATION
 # --------------------------------------------------
 
-def get_current_user(token: str = Depends(oauth2_scheme)):
+def get_current_user(
+    token: str = Depends(oauth2_scheme)
+):
 
     credentials_exception = HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
@@ -200,14 +268,16 @@ def get_current_user(token: str = Depends(oauth2_scheme)):
 
 
 # --------------------------------------------------
-# ADMIN AUTHORIZATION DEPENDENCY
+# ADMIN AUTHORIZATION
 # --------------------------------------------------
 
-def get_admin_user(current_user: dict = Depends(get_current_user)):
+def get_admin_user(
+    current_user: dict = Depends(get_current_user)
+):
 
     if current_user["role"] != "admin":
         raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
+            status_code=403,
             detail="Admin access required"
         )
 
@@ -220,12 +290,16 @@ def get_admin_user(current_user: dict = Depends(get_current_user)):
 
 @app.get("/")
 def home():
-    return {"message": "Welcome to Backend Internship API"}
+    return {
+        "message": "Welcome to Backend Internship API"
+    }
 
 
 @app.get("/health")
 def health_check():
-    return {"status": "healthy"}
+    return {
+        "status": "healthy"
+    }
 
 
 # --------------------------------------------------
@@ -236,12 +310,16 @@ def health_check():
 async def get_external_data():
 
     try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
+        async with httpx.AsyncClient(
+            timeout=10.0
+        ) as client:
+
             response = await client.get(
                 "https://jsonplaceholder.typicode.com/posts/1"
             )
 
             response.raise_for_status()
+
             return response.json()
 
     except httpx.TimeoutException:
@@ -264,7 +342,7 @@ async def get_external_data():
 
 
 # --------------------------------------------------
-# REGISTER
+# USER REGISTRATION
 # --------------------------------------------------
 
 @app.post(
@@ -281,7 +359,11 @@ def register(user: UserCreate):
         )
 
     for existing_user in users_db.values():
-        if existing_user["email"].lower() == user.email.lower():
+
+        if (
+            existing_user["email"].lower()
+            == user.email.lower()
+        ):
             raise HTTPException(
                 status_code=409,
                 detail="Email already registered"
@@ -296,17 +378,22 @@ def register(user: UserCreate):
 
     users_db[user.username] = new_user
 
-    logger.info("User registered: %s", user.username)
+    logger.info(
+        "User registered: %s",
+        user.username
+    )
 
     return new_user
 
 
 # --------------------------------------------------
-# LOGIN
+# USER LOGIN
 # --------------------------------------------------
 
 @app.post("/login")
-def login(form_data: OAuth2PasswordRequestForm = Depends()):
+def login(
+    form_data: OAuth2PasswordRequestForm = Depends()
+):
 
     user = users_db.get(form_data.username)
 
@@ -314,15 +401,21 @@ def login(form_data: OAuth2PasswordRequestForm = Depends()):
         form_data.password,
         user["hashed_password"]
     ):
+
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Incorrect username or password",
             headers={"WWW-Authenticate": "Bearer"}
         )
 
-    access_token = create_access_token(user["username"])
+    access_token = create_access_token(
+        user["username"]
+    )
 
-    logger.info("User logged in: %s", user["username"])
+    logger.info(
+        "User logged in: %s",
+        user["username"]
+    )
 
     return {
         "access_token": access_token,
@@ -334,7 +427,10 @@ def login(form_data: OAuth2PasswordRequestForm = Depends()):
 # CURRENT USER
 # --------------------------------------------------
 
-@app.get("/me", response_model=UserPublic)
+@app.get(
+    "/me",
+    response_model=UserPublic
+)
 def read_current_user(
     current_user: dict = Depends(get_current_user)
 ):
@@ -342,108 +438,136 @@ def read_current_user(
 
 
 # --------------------------------------------------
-# GET ALL ITEMS
+# GET ALL ITEMS - DATABASE
 # --------------------------------------------------
 
-@app.get("/items", response_model=list[Item])
-def get_items():
+@app.get(
+    "/items",
+    response_model=list[ItemPublic]
+)
+def get_items(
+    session: Session = Depends(get_session)
+):
+
+    statement = select(Item)
+
+    items = session.exec(statement).all()
+
     return items
 
 
 # --------------------------------------------------
-# GET ITEM BY ID
+# GET ITEM BY ID - DATABASE
 # --------------------------------------------------
 
-@app.get("/items/{item_id}", response_model=Item)
-def get_item(item_id: int):
+@app.get(
+    "/items/{item_id}",
+    response_model=ItemPublic
+)
+def get_item(
+    item_id: int,
+    session: Session = Depends(get_session)
+):
 
-    for item in items:
-        if item.id == item_id:
-            return item
+    item = session.get(Item, item_id)
 
-    raise HTTPException(
-        status_code=404,
-        detail="Item not found"
-    )
+    if not item:
+        raise HTTPException(
+            status_code=404,
+            detail="Item not found"
+        )
+
+    return item
 
 
 # --------------------------------------------------
-# CREATE ITEM
+# CREATE ITEM - DATABASE
 # --------------------------------------------------
 
 @app.post(
     "/items",
-    response_model=Item,
+    response_model=ItemPublic,
     status_code=status.HTTP_201_CREATED
 )
 def create_item(
     item: ItemCreate,
+    session: Session = Depends(get_session),
     current_user: dict = Depends(get_current_user)
 ):
 
-    new_item_id = max(
-        (existing.id for existing in items),
-        default=0
-    ) + 1
-
-    new_item = Item(
-        id=new_item_id,
+    db_item = Item(
         name=item.name,
         price=item.price,
         owner_username=current_user["username"]
     )
 
-    items.append(new_item)
+    session.add(db_item)
+
+    session.commit()
+
+    session.refresh(db_item)
 
     logger.info(
         "Item %s created by %s",
-        new_item_id,
+        db_item.id,
         current_user["username"]
     )
 
-    return new_item
+    return db_item
 
 
 # --------------------------------------------------
-# UPDATE ITEM - OWNER ONLY
+# UPDATE ITEM - OWNER OR ADMIN
 # --------------------------------------------------
 
-@app.put("/items/{item_id}", response_model=Item)
+@app.put(
+    "/items/{item_id}",
+    response_model=ItemPublic
+)
 def update_item(
     item_id: int,
     updated_item: ItemCreate,
+    session: Session = Depends(get_session),
     current_user: dict = Depends(get_current_user)
 ):
 
-    for index, existing_item in enumerate(items):
+    db_item = session.get(Item, item_id)
 
-        if existing_item.id == item_id:
+    if not db_item:
+        raise HTTPException(
+            status_code=404,
+            detail="Item not found"
+        )
 
-            if (
-                existing_item.owner_username
-                != current_user["username"]
-                and current_user["role"] != "admin"
-            ):
-                raise HTTPException(
-                    status_code=403,
-                    detail="You can only edit your own items"
-                )
+    is_admin = current_user["role"] == "admin"
 
-            updated = Item(
-                id=item_id,
-                name=updated_item.name,
-                price=updated_item.price,
-                owner_username=existing_item.owner_username
-            )
-
-            items[index] = updated
-
-            return updated
-
-    raise HTTPException(
-        status_code=404,
-        detail="Item not found"
+    is_owner = (
+        db_item.owner_username
+        == current_user["username"]
     )
+
+    if not is_admin and not is_owner:
+        raise HTTPException(
+            status_code=403,
+            detail="You can only edit your own items"
+        )
+
+    db_item.name = updated_item.name
+    db_item.price = updated_item.price
+
+    session.add(db_item)
+
+    session.commit()
+
+    session.refresh(db_item)
+
+    logger.info(
+        "Item %s updated by %s",
+        item_id,
+        current_user["username"]
+    )
+
+    return db_item
 
 
 # --------------------------------------------------
@@ -453,33 +577,41 @@ def update_item(
 @app.delete("/items/{item_id}")
 def delete_item(
     item_id: int,
+    session: Session = Depends(get_session),
     current_user: dict = Depends(get_current_user)
 ):
 
-    for item in items:
+    db_item = session.get(Item, item_id)
 
-        if item.id == item_id:
+    if not db_item:
+        raise HTTPException(
+            status_code=404,
+            detail="Item not found"
+        )
 
-            is_admin = current_user["role"] == "admin"
-            is_owner = item.owner_username == current_user["username"]
+    is_admin = current_user["role"] == "admin"
 
-            if not is_admin and not is_owner:
-                raise HTTPException(
-                    status_code=403,
-                    detail="You can only delete your own items"
-                )
-
-            items.remove(item)
-
-            logger.info(
-                "Item %s deleted by %s",
-                item_id,
-                current_user["username"]
-            )
-
-            return {"message": "Item deleted successfully"}
-
-    raise HTTPException(
-        status_code=404,
-        detail="Item not found"
+    is_owner = (
+        db_item.owner_username
+        == current_user["username"]
     )
+
+    if not is_admin and not is_owner:
+        raise HTTPException(
+            status_code=403,
+            detail="You can only delete your own items"
+        )
+
+    session.delete(db_item)
+
+    session.commit()
+
+    logger.info(
+        "Item %s deleted by %s",
+        item_id,
+        current_user["username"]
+    )
+
+    return {
+        "message": "Item deleted successfully"
+    }
