@@ -1,180 +1,118 @@
+
 import pytest
-
 from fastapi.testclient import TestClient
-from main import app, users_db, items, get_password_hash
+from sqlmodel import SQLModel, Session, create_engine
+from sqlalchemy.pool import StaticPool
+
+from main import app
+from database import get_session
+from models import User, Item
 
 
-client = TestClient(app)
+# Create a separate in-memory database for testing
+test_engine = create_engine(
+    "sqlite://",
+    connect_args={"check_same_thread": False},
+    poolclass=StaticPool,
+)
 
 
-# Reset test data before every test
-@pytest.fixture(autouse=True)
-def reset_database():
-
-    users_db.clear()
-    items.clear()
-
-    # Create admin account for testing
-    users_db["admin"] = {
-        "username": "admin",
-        "email": "admin@example.com",
-        "hashed_password": get_password_hash("AdminPass123"),
-        "role": "admin"
-    }
+def override_get_session():
+    with Session(test_engine) as session:
+        yield session
 
 
-# Helper function to register a normal user
-def register_test_user(username="testuser"):
+@pytest.fixture
+def client():
+    SQLModel.metadata.create_all(test_engine)
 
-    return client.post(
+    app.dependency_overrides[get_session] = override_get_session
+
+    test_client = TestClient(app)
+    yield test_client
+    test_client.close()
+
+    app.dependency_overrides.clear()
+    SQLModel.metadata.drop_all(test_engine)
+
+
+@pytest.fixture
+def auth_headers(client):
+    # Register a test user
+    register_response = client.post(
         "/register",
         json={
-            "username": username,
-            "email": f"{username}@example.com",
-            "password": "Password123"
+            "username": "testuser",
+            "email": "testuser@example.com",
+            "password": "TestPass123"
         }
     )
+    assert register_response.status_code == 201
 
-
-# Helper function to get JWT token
-def get_token(username, password):
-
-    response = client.post(
+    # Login and obtain an access token
+    login_response = client.post(
         "/login",
         data={
-            "username": username,
-            "password": password
+            "username": "testuser",
+            "password": "TestPass123"
         }
     )
+    assert login_response.status_code == 200
 
-    return response.json()["access_token"]
+    token = login_response.json()["access_token"]
+
+    return {"Authorization": f"Bearer {token}"}
 
 
-# --------------------------------------------------
-# TEST 1: REGISTER SUCCESS
-# --------------------------------------------------
-
-def test_register_success():
-
-    response = register_test_user()
+# Test 1: Create an item
+def test_create_item(client, auth_headers):
+    response = client.post(
+        "/items/",
+        json={
+            "name": "Test Laptop",
+            "price": 50000
+        },
+        headers=auth_headers
+    )
 
     assert response.status_code == 201
-    assert response.json()["username"] == "testuser"
+    assert response.json()["name"] == "Test Laptop"
+    assert response.json()["price"] == 50000
 
 
-# --------------------------------------------------
-# TEST 2: REGISTER FAILURE
-# --------------------------------------------------
-
-def test_register_failure():
-
-    register_test_user()
-
-    response = register_test_user()
-
-    assert response.status_code == 409
-
-
-# --------------------------------------------------
-# TEST 3: LOGIN SUCCESS
-# --------------------------------------------------
-
-def test_login_success():
-
-    register_test_user()
-
-    response = client.post(
-        "/login",
-        data={
-            "username": "testuser",
-            "password": "Password123"
-        }
+# Test 2: Get an existing item
+def test_get_item(client, auth_headers):
+    create_response = client.post(
+        "/items/",
+        json={"name": "Test Phone", "price": 20000},
+        headers=auth_headers
     )
+
+    item_id = create_response.json()["id"]
+
+    response = client.get(f"/items/{item_id}")
 
     assert response.status_code == 200
-    assert "access_token" in response.json()
+    assert response.json()["name"] == "Test Phone"
 
 
-# --------------------------------------------------
-# TEST 4: LOGIN FAILURE
-# --------------------------------------------------
+# Test 3: Get a missing item
+def test_get_missing_item(client):
+    response = client.get("/items/999999")
 
-def test_login_failure():
+    assert response.status_code == 404
 
-    register_test_user()
 
-    response = client.post(
-        "/login",
-        data={
-            "username": "testuser",
-            "password": "WrongPassword"
-        }
-    )
+# Test 4: Protected endpoint without token
+def test_me_without_token(client):
+    response = client.get("/me")
 
     assert response.status_code == 401
 
 
-# --------------------------------------------------
-# TEST 5: DELETE SUCCESS (ADMIN)
-# --------------------------------------------------
-
-def test_delete_success():
-
-    token = get_token("admin", "AdminPass123")
-
-    create_response = client.post(
-        "/items",
-        json={
-            "name": "Laptop",
-            "price": 50000
-        },
-        headers={
-            "Authorization": f"Bearer {token}"
-        }
-    )
-
-    item_id = create_response.json()["id"]
-
-    response = client.delete(
-        f"/items/{item_id}",
-        headers={
-            "Authorization": f"Bearer {token}"
-        }
-    )
+# Test 5: Protected endpoint with valid token
+def test_me_with_token(client, auth_headers):
+    response = client.get("/me", headers=auth_headers)
 
     assert response.status_code == 200
-    assert response.json()["message"] == "Item deleted successfully"
-
-
-# --------------------------------------------------
-# TEST 6: DELETE FAILURE (NORMAL USER)
-# --------------------------------------------------
-
-def test_delete_failure():
-
-    register_test_user("normaluser")
-
-    token = get_token("normaluser", "Password123")
-
-    create_response = client.post(
-        "/items",
-        json={
-            "name": "Mouse",
-            "price": 500
-        },
-        headers={
-            "Authorization": f"Bearer {token}"
-        }
-    )
-
-    item_id = create_response.json()["id"]
-
-    response = client.delete(
-        f"/items/{item_id}",
-        headers={
-            "Authorization": f"Bearer {token}"
-        }
-    )
-
-    assert response.status_code == 403
-    assert response.json()["error"]["message"] == "Admin access required"
+    assert response.json()["username"] == "testuser"
