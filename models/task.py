@@ -1,5 +1,8 @@
-
+from typing import TYPE_CHECKING
 from sqlmodel import SQLModel, Field, Relationship
+
+if TYPE_CHECKING:
+    from models.user import User
 
 
 class Task(SQLModel, table=True):
