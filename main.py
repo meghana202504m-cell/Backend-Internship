@@ -1,7 +1,6 @@
 
-import logging
 from contextlib import asynccontextmanager
-
+import time
 import httpx
 
 from fastapi import FastAPI, HTTPException, Request
@@ -14,18 +13,13 @@ from sqlmodel import Session, select
 from database import engine, create_db_and_tables
 from models.user import User
 from models.item import Item
-from routers import users, items
+from models.task import Task
+from routers import users, items, tasks
 from security import get_password_hash
+from logging_config import logger
 
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(levelname)s:%(name)s:%(message)s"
-)
-
-logger = logging.getLogger(__name__)
-
-
+# Application lifespan
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     create_db_and_tables()
@@ -52,10 +46,56 @@ async def lifespan(app: FastAPI):
     yield
 
 
+# Create FastAPI application
 app = FastAPI(
     title="Backend Internship API",
     lifespan=lifespan
 )
+
+
+# Middleware: log every request
+@app.middleware("http")
+async def log_requests(request: Request, call_next):
+    start_time = time.perf_counter()
+
+    method = request.method
+    path = request.url.path
+
+    try:
+        response = await call_next(request)
+
+        duration = time.perf_counter() - start_time
+
+        logger.info(
+            "%s %s | Status: %s | Time taken: %.4f seconds",
+            method,
+            path,
+            response.status_code,
+            duration
+        )
+
+        # Log HTTP error responses
+        if response.status_code >= 400:
+            logger.error(
+                "HTTP error | Method: %s | Path: %s | Status: %s",
+                method,
+                path,
+                response.status_code
+            )
+
+        return response
+
+    except Exception:
+        duration = time.perf_counter() - start_time
+
+        logger.exception(
+            "Unexpected error | Method: %s | Path: %s | Time taken: %.4f seconds",
+            method,
+            path,
+            duration
+        )
+
+        raise
 
 
 # Custom HTTP error handler
@@ -144,3 +184,4 @@ async def get_external_data():
 # Connect routers
 app.include_router(users.router)
 app.include_router(items.router)
+app.include_router(tasks.router)

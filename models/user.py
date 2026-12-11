@@ -10,3 +10,4 @@ class User(SQLModel, table=True):
     role: str = "user"
 
     items: list["Item"] = Relationship(back_populates="owner")
+    tasks: list["Task"] = Relationship(back_populates="owner")

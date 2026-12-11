@@ -18,3 +18,6 @@ __pycache__/
 *.db
 *.sqlite
 *.sqlite3
+
+app.log
+app.log.*
